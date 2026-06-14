@@ -1,0 +1,56 @@
+#!/bin/bash
+
+PROJECT_DIR="/Users/ryohei/Developer/personal/momiji"
+LOG_DIR="$PROJECT_DIR/.logs"
+
+echo "開発環境を停止します..."
+
+# ── PID ファイルで停止 ─────────────────────────────────────
+stop_pid_file() {
+    local pid_file="$1"
+    local name="$2"
+    if [ -f "$pid_file" ]; then
+        local pid
+        pid=$(cat "$pid_file")
+        # gradle bootRun は子プロセスを持つので、プロセスグループごと終了
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+            echo "  ✓ $name 停止 (PID: $pid)"
+        fi
+        rm -f "$pid_file"
+    fi
+}
+
+stop_pid_file "$LOG_DIR/frontend.pid" "Frontend"
+stop_pid_file "$LOG_DIR/backend.pid"  "Backend"
+stop_pid_file "$LOG_DIR/stripe.pid"   "Stripe listen"
+
+# ── ポートで念押し ─────────────────────────────────────────
+kill_port() {
+    local port=$1
+    local pid
+    pid=$(lsof -ti :"$port" 2>/dev/null)
+    if [ -n "$pid" ]; then
+        kill -9 "$pid" 2>/dev/null || true
+        echo "  ✓ Port $port 解放"
+    fi
+}
+
+kill_port 3000
+kill_port 9090
+kill_port 9091
+
+# ── Docker 停止（コンテナは残す・全 volume 保持）──────────────
+# docker compose down はコンテナを削除し anonymous volume も消えるため
+# Axon Server の Raft ログが失われ次回起動時に不整合になる。
+# stop はプロセスを止めるだけで volume を全て保持するので安全。
+echo "  Docker コンテナ停止中..."
+docker compose -f "$PROJECT_DIR/local/docker-compose.yaml" stop > /dev/null 2>&1
+echo "  ✓ Docker 停止"
+
+echo ""
+echo "======================================"
+echo " 開発環境 停止完了"
+echo " ※ データは保持されています"
+echo " 再開: start-momiji"
+echo "======================================"

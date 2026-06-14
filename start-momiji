@@ -1,0 +1,137 @@
+#!/bin/bash
+
+PROJECT_DIR="/Users/ryohei/Developer/personal/momiji"
+LOG_DIR="$PROJECT_DIR/.logs"
+mkdir -p "$LOG_DIR"
+
+# ── ヘルパー ──────────────────────────────────────────────
+kill_port() {
+    local port=$1
+    local pid
+    pid=$(lsof -ti :"$port" 2>/dev/null)
+    if [ -n "$pid" ]; then
+        echo "  Port $port 競合 (PID: $pid) → 終了"
+        kill -9 "$pid" 2>/dev/null || true
+        sleep 0.5
+    fi
+}
+
+wait_healthy() {
+    local name=$1
+    local max=60
+    for i in $(seq 1 $max); do
+        local status
+        status=$(docker inspect "momiji-${name}-1" --format '{{.State.Health.Status}}' 2>/dev/null)
+        if [ "$status" = "healthy" ]; then
+            echo "  ✓ $name healthy"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "  ✗ $name の起動がタイムアウトしました"
+    return 1
+}
+
+# ── 1. Docker / Axon Server ────────────────────────────────
+echo "[1/4] Docker チェック..."
+cd "$PROJECT_DIR"
+axon_status=$(docker inspect momiji-axon-server-1 --format '{{.State.Status}}' 2>/dev/null || echo "missing")
+axon_health=$(docker inspect momiji-axon-server-1 --format '{{.State.Health.Status}}' 2>/dev/null || echo "missing")
+
+reset_axon() {
+    # ライセンス切れの強制終了で Raft ログが壊れるため restart では回復不可。
+    # コンテナを -v 付きで削除（anonymous volume の Raft ログも除去）し、
+    # named volume（config DB / events）も削除して完全クリーン再作成する。
+    echo "  Axon Server をクリーン再作成中..."
+    docker rm -f -v momiji-axon-server-1 2>/dev/null || true
+    docker volume rm momiji_momiji-axonserver-data momiji_momiji-axonserver-events 2>/dev/null || true
+    echo "  ✓ Axon Server volume 削除完了（イベントデータはリセットされます）"
+}
+
+if [ "$axon_status" = "missing" ]; then
+    # コンテナ自体が存在しない → named volume だけ残っていると Raft 不整合になるため削除
+    echo "  Axon Server コンテナ不在 → volume 削除して再作成"
+    docker volume rm momiji_momiji-axonserver-data momiji_momiji-axonserver-events 2>/dev/null || true
+elif [ "$axon_health" = "unhealthy" ]; then
+    # unhealthy = ライセンス切れ後の Raft 破損 → クリーン再作成
+    echo "  Axon Server unhealthy（12時間制限切れ）→ クリーン再作成"
+    reset_axon
+fi
+
+task docker-up 2>/dev/null || {
+    echo "  docker-up 失敗。ログを確認してください: docker compose -f local/docker-compose.yaml logs"
+    exit 1
+}
+
+# ── 2. ポート競合解消 ──────────────────────────────────────
+echo "[2/4] ポート解放..."
+kill_port 3000
+kill_port 9090
+kill_port 9091
+
+# ── 3. Backend 起動 ────────────────────────────────────────
+echo "[3/4] Backend 起動中..."
+cd "$PROJECT_DIR/backend"
+./gradlew bootRun > "$LOG_DIR/backend.log" 2>&1 &
+echo $! > "$LOG_DIR/backend.pid"
+echo "  ログ: $LOG_DIR/backend.log"
+
+# Backend 起動待ち（最大 120 秒）
+echo "  起動待機中..."
+for i in $(seq 1 60); do
+    if nc -z localhost 9090 2>/dev/null; then
+        echo "  ✓ Backend (port 9090) 起動完了"
+        break
+    fi
+    if [ "$i" -eq 60 ]; then
+        echo "  ✗ Backend 起動タイムアウト。ログを確認: tail -f $LOG_DIR/backend.log"
+        exit 1
+    fi
+    sleep 2
+done
+
+# ── 4. Frontend 起動 ───────────────────────────────────────
+echo "[4/4] Frontend 起動中..."
+cd "$PROJECT_DIR/frontend"
+pnpm dev > "$LOG_DIR/frontend.log" 2>&1 &
+echo $! > "$LOG_DIR/frontend.pid"
+echo "  ログ: $LOG_DIR/frontend.log"
+
+# Frontend 起動待ち（最大 30 秒）
+for i in $(seq 1 15); do
+    if curl -sf http://localhost:3000 > /dev/null 2>&1; then
+        echo "  ✓ Frontend (port 3000) 起動完了"
+        break
+    fi
+    sleep 2
+done
+
+# ── 5. Stripe listen 起動 ──────────────────────────────────
+echo "[5/5] Stripe listen 起動中..."
+stripe listen --forward-to localhost:9090/api/webhooks/stripe > "$LOG_DIR/stripe.log" 2>&1 &
+echo $! > "$LOG_DIR/stripe.pid"
+echo "  ログ: $LOG_DIR/stripe.log"
+echo "  ✓ Stripe listen 起動"
+
+# ── 完了 ──────────────────────────────────────────────────
+echo ""
+echo "======================================"
+echo " 開発環境 起動完了"
+echo "======================================"
+echo " Frontend : http://localhost:3000"
+echo " Backend  : http://localhost:9090"
+echo " Axon UI  : http://localhost:8024"
+echo " Keycloak : http://localhost:8085"
+echo " Mailpit  : http://localhost:8025"
+echo " MinIO    : http://localhost:9001"
+echo " Grafana  : http://localhost:3001"
+echo "======================================"
+echo " ログ確認:"
+echo "   tail -f $LOG_DIR/backend.log"
+echo "   tail -f $LOG_DIR/frontend.log"
+echo "   tail -f $LOG_DIR/stripe.log"
+echo "======================================"
+echo " 停止: stop-momiji"
+echo ""
+
+open http://localhost:3000
